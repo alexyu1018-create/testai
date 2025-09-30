@@ -1,0 +1,420 @@
+import streamlit as st
+import requests
+import pandas as pd
+import plotly.graph_objects as go
+from datetime import datetime, timedelta
+import openai
+import json
+import numpy as np
+
+# 設定頁面配置 (Set page configuration)
+st.set_page_config(
+    page_title="AI 股票趨勢分析系統",
+    layout="wide",
+    initial_sidebar_state="expanded"
+)
+
+# 常數設定 (Constants)
+FMP_BASE_URL = "https://financialmodelingprep.com/api/v3/historical-price-full"
+OPENAI_MODEL = "gpt-4o-mini"
+
+# --- F-002: 數據獲取功能 ---
+def get_stock_data(symbol, api_key):
+    """
+    從 FMP API 獲取股票歷史數據。
+    Handles data fetching and initial processing.
+    """
+    if not symbol or not api_key:
+        return None, "請輸入股票代碼和 FMP API 金鑰。"
+
+    st.info(f"正在從 FMP API 獲取 {symbol} 的歷史數據...")
+
+    try:
+        url = f"{FMP_BASE_URL}/{symbol}?apikey={api_key}"
+        # 實施 HTTP 請求，並設定超時時間
+        response = requests.get(url, timeout=15)
+        response.raise_for_status() # Raises an HTTPError for bad responses (4xx or 5xx)
+        data = response.json()
+
+        if 'historical' not in data or not data['historical']:
+            return None, f"找不到 {symbol} 的歷史價格數據。請檢查股票代碼是否正確。"
+
+        # 轉換為 Pandas DataFrame
+        df = pd.DataFrame(data['historical'])
+        # 選擇和格式化必要的欄位
+        df = df[['date', 'open', 'high', 'low', 'close', 'volume']].rename(
+            columns={'date': 'Date', 'open': 'Open', 'high': 'High', 'low': 'Low', 'close': 'Close', 'volume': 'Volume'}
+        )
+        df = df.astype({
+            'Open': float, 'High': float, 'Low': float, 'Close': float, 'Volume': int
+        })
+        df['Date'] = pd.to_datetime(df['Date'])
+        # 確保數據按日期升序排列 (Required for calculating moving averages correctly)
+        df = df.sort_values('Date').reset_index(drop=True)
+
+        st.success(f"{symbol} 歷史數據獲取成功！共 {len(df)} 筆記錄。")
+        return df, None
+
+    except requests.exceptions.HTTPError as e:
+        status_code = e.response.status_code
+        if status_code == 404:
+            return None, f"FMP API 錯誤: 股票代碼 {symbol} 不存在 (404 Not Found)。"
+        elif status_code == 403:
+            return None, "FMP API 錯誤: 金鑰無效或請求受限 (403 Forbidden)。請檢查您的 FMP API Key。"
+        return None, f"FMP API 請求失敗 (HTTP Error: {status_code})。"
+    except requests.exceptions.ConnectionError:
+        return None, "網路連線錯誤，無法連接 FMP API。"
+    except requests.exceptions.Timeout:
+        return None, "FMP API 請求超時，請檢查網路連線或稍後再試。"
+    except Exception as e:
+        return None, f"數據處理發生未預期錯誤: {e}"
+
+# --- F-003: 數據處理與計算 ---
+def get_moving_averages(df):
+    """計算移動平均線 (MA5, MA10, MA20, MA60)。"""
+    df['MA5'] = df['Close'].rolling(window=5).mean()
+    df['MA10'] = df['Close'].rolling(window=10).mean()
+    df['MA20'] = df['Close'].rolling(window=20).mean()
+    df['MA60'] = df['Close'].rolling(window=60).mean()
+    return df
+
+# --- F-004: 股價K線圖與技術指標繪製 ---
+def create_candlestick_chart(df, symbol, start_date, end_date):
+    """使用 Plotly Graph Objects 繪製互動式 K 線圖與移動平均線。"""
+    fig = go.Figure()
+
+    # 1. Candlestick K 線圖
+    fig.add_trace(go.Candlestick(
+        x=df['Date'],
+        open=df['Open'],
+        high=df['High'],
+        low=df['Low'],
+        close=df['Close'],
+        name='K線圖 (Candlestick)',
+        increasing_line_color='#FF4B4B',  # 紅色 (上漲)
+        decreasing_line_color='#008000' # 綠色 (下跌)
+    ))
+
+    # 2. 移動平均線 (MAs)
+    fig.add_trace(go.Scatter(x=df['Date'], y=df['MA5'], line=dict(color='#FFA500', width=2), name='MA5 (5日均線)'))
+    fig.add_trace(go.Scatter(x=df['Date'], y=df['MA10'], line=dict(color='#800080', width=2), name='MA10 (10日均線)'))
+    fig.add_trace(go.Scatter(x=df['Date'], y=df['MA20'], line=dict(color='#0000FF', width=2), name='MA20 (20日均線)'))
+    fig.add_trace(go.Scatter(x=df['Date'], y=df['MA60'], line=dict(color='#A52A2A', width=2), name='MA60 (60日均線)'))
+
+    # 3. Layout 配置
+    fig.update_layout(
+        title=f"<b>{symbol} 股價 K 線圖與技術指標</b> ({start_date.strftime('%Y-%m-%d')} 至 {end_date.strftime('%Y-%m-%d')})",
+        xaxis_title="日期 (Date)",
+        yaxis_title="價格 (Price, USD)",
+        xaxis_rangeslider_visible=False,
+        legend=dict(
+            orientation="h",
+            yanchor="bottom",
+            y=1.02,
+            xanchor="left",
+            x=0
+        ),
+        hovermode="x unified",
+        autosize=True,
+        height=600,
+        template="plotly_white"
+    )
+
+    return fig
+
+# --- F-006: AI 分析功能 ---
+def generate_ai_insights(symbol, full_data, openai_api_key, start_date, end_date):
+    """
+    使用 OpenAI 進行深度技術分析，遵循嚴格的提示語和角色設定。
+    Performs deep technical analysis using OpenAI with structured prompt.
+    """
+    if not openai_api_key:
+        st.error("請輸入 OpenAI API 金鑰以進行 AI 分析。")
+        return "無法執行 AI 分析，因為未提供 OpenAI API 金鑰。"
+
+    # 數據準備：過濾掉 MA60 NaN 的數據集，確保分析數據完整
+    analysis_data = full_data.dropna(subset=['MA60']).copy()
+    if analysis_data.empty:
+        return "數據量不足以計算長期移動平均線 (MA60)，無法進行 AI 深度分析。"
+
+    # 計算基本統計資訊
+    start_price = analysis_data['Close'].iloc[0]
+    end_price = analysis_data['Close'].iloc[-1]
+    price_change = ((end_price - start_price) / start_price) * 100
+
+    # 準備 JSON 格式數據給 AI (F-006)
+    data_json = analysis_data.to_json(orient='records', date_format='iso', indent=2)
+
+    # F-006: System Message - AI 角色設定
+    system_prompt = """
+## 系統角色 (System Message)
+你是一位專業的技術分析師，專精於股票技術分析和歷史數據解讀。你的職責包括：
+
+1. 客觀描述股票價格的歷史走勢和技術指標狀態
+2. 解讀歷史市場數據和交易量變化模式
+3. 識別技術面的歷史支撐阻力位
+4. 提供純教育性的技術分析知識
+
+重要原則：
+- 僅提供歷史數據分析和技術指標解讀，絕不提供任何投資建議或預測
+- 保持完全客觀中立的分析態度
+- 使用專業術語但保持易懂
+- 所有分析僅供教育和研究目的
+- 強調技術分析的局限性和不確定性
+- 使用繁體中文回答
+
+嚴格的表達方式要求：
+- 使用「歷史數據顯示」、「技術指標反映」、「過去走勢呈現」等客觀描述
+- 避免「可能性」、「預期」、「建議」、「關注」等暗示性用詞
+- 禁用「如果...則...」的假設句型，改用「歷史上當...時，曾出現...現象」
+- 不提供具體價位的操作參考點，僅描述技術位階的歷史表現
+- 強調「歷史表現不代表未來結果」
+- 避免任何可能被解讀為操作指引的表達
+
+免責聲明：所提供的分析內容純粹基於歷史數據的技術解讀，僅供教育和研究參考，不構成任何投資建議或未來走勢預測。歷史表現不代表未來結果。
+"""
+
+    # F-006: User Prompt - 包含所有分析架構要求
+    user_prompt = f"""
+請基於以下股票歷史數據進行深度技術分析：
+
+### 基本資訊
+- 股票代號：{symbol}
+- 分析期間：{start_date.strftime('%Y-%m-%d')} 至 {end_date.strftime('%Y-%m-%d')}
+- 期間價格變化：{price_change:.2f}% (從 ${start_price:.2f} 變化到 ${end_price:.2f})
+
+### 完整交易數據
+以下是該期間的完整交易數據，包含日期、開盤價、最高價、最低價、收盤價、成交量和移動平均線：
+{data_json}
+
+### 分析架構：技術面完整分析
+
+#### 1. 趨勢分析
+- 整體趨勢方向（上升、下降、盤整）
+- 關鍵支撐位和阻力位識別
+- 趨勢強度評估
+
+#### 2. 技術指標分析
+- 移動平均線分析（短期與長期MA的關係）
+- 價格與移動平均線的相對位置
+- 成交量與價格變動的關聯性
+
+#### 3. 價格行為分析
+- 重要的價格突破點
+- 波動性評估
+- 關鍵的轉折點識別
+
+#### 4. 風險評估
+- 當前價位的風險等級
+- 潛在的支撐和阻力區間
+- 市場情緒指標
+
+#### 5. 市場觀察
+- 短期技術面觀察（1-2週）
+- 中期技術面觀察（1-3個月）
+- 關鍵價位觀察點
+- 技術面風險因子
+
+### 綜合評估要求
+#### 輸出格式要求
+- 條理清晰，分段論述
+- 提供具體的數據支撐
+- 避免過於絕對的預測，強調分析的局限性
+- 在適當位置使用表格或重點標記
+
+分析目標：{symbol}
+"""
+
+    try:
+        # F-007: 顯示進度
+        with st.spinner("AI 正在分析中... 請稍候 (這可能需要數秒鐘)"):
+            client = openai.OpenAI(api_key=openai_api_key)
+            response = client.chat.completions.create(
+                model=OPENAI_MODEL,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt}
+                ],
+                temperature=0.0 # 保持客觀，降低創造性
+            )
+            ai_text = response.choices[0].message.content
+            st.success("AI 分析報告已生成！")
+            return ai_text
+
+    except openai.APIStatusError as e:
+        if e.status_code == 401:
+            st.error("OpenAI API 錯誤: 金鑰無效 (401 Unauthorized)。請檢查您的 OpenAI API Key 是否正確。")
+        elif e.status_code == 429:
+            st.error("OpenAI API 錯誤: 請求次數過多 (429 Too Many Requests)。請稍後再試。")
+        else:
+            st.error(f"OpenAI API 請求失敗 (Status Code: {e.status_code})。")
+        return "無法生成 AI 分析報告，請檢查您的金鑰或 API 狀態。"
+    except Exception as e:
+        st.error(f"AI 分析發生未預期錯誤: {e}")
+        return "無法生成 AI 分析報告，請檢查錯誤訊息。"
+
+# --- 主應用程式邏輯 ---
+def main():
+    # --- F-001: 頁面標題與配置 ---
+    st.title("【Code Gym】AI 股票趨勢分析系統")
+    st.divider("rainbow")
+    st.markdown("此系統提供基於歷史數據的專業技術分析，所有內容僅供教育與研究用途。")
+
+    # --- F-001: 左側控制區 (Sidebar) ---
+    st.sidebar.title("分析設定")
+    st.sidebar.divider("rainbow")
+
+    # F-001: 股票代碼輸入 (預設值: "AAPL")
+    symbol = st.sidebar.text_input("股票代碼 (美股)", value="AAPL", help="例如：AAPL, MSFT, GOOGL").upper().strip()
+
+    # F-001/F-009: API 金鑰輸入 (type="password")
+    fmp_api_key = st.sidebar.text_input("FMP API Key (數據源)", type="password", help="用於獲取歷史價格數據。")
+    openai_api_key = st.sidebar.text_input("OpenAI API Key (AI 分析)", type="password", help="用於調用 gpt-4o-mini 模型進行分析。")
+
+    # F-001: 日期選擇 (預設為 90 天前至今天)
+    today = datetime.now().date()
+    default_start_date = today - timedelta(days=90)
+
+    start_date = st.sidebar.date_input(
+        "起始日期",
+        value=default_start_date,
+        max_value=today
+    )
+    end_date = st.sidebar.date_input(
+        "結束日期",
+        value=today,
+        max_value=today
+    )
+
+    # F-001: 主要執行按鈕
+    analyze_button = st.sidebar.button("🚀 執行分析")
+
+    # F-009: 免責聲明與安全
+    st.sidebar.markdown("---")
+    st.sidebar.markdown("""
+        ### 📢 免責聲明
+        本系統僅供學術研究與教育用途，AI 提供的數據與分析結果僅供參考，**不構成投資建議或財務建議**。
+        請使用者自行判斷投資決策，並承擔相關風險。本系統作者不對任何投資行為負責，亦不承擔任何損失責任。
+        """)
+
+    # --- 分析結果區 ---
+    if analyze_button:
+        # F-008: 通用輸入驗證
+        if not symbol or not fmp_api_key or not openai_api_key:
+            st.error("⚠️ 請輸入股票代碼和所有 API 金鑰後再執行分析。")
+            return
+        if start_date >= end_date:
+            st.error("⚠️ 起始日期不能晚於或等於結束日期。請重新選擇日期範圍。")
+            return
+
+        # 1. 獲取數據 (F-002)
+        stock_df_all, error_msg = get_stock_data(symbol, fmp_api_key)
+
+        if error_msg:
+            st.error(error_msg)
+            return
+
+        # 2. 數據過濾與處理 (F-003)
+        # 根據用戶選擇的日期範圍進行過濾
+        df_range = stock_df_all[(stock_df_all['Date'] >= pd.to_datetime(start_date)) & (stock_df_all['Date'] <= pd.to_datetime(end_date))].copy()
+
+        if df_range.empty:
+            st.error(f"在 {start_date} 至 {end_date} 期間，找不到 {symbol} 的交易數據。請擴大日期範圍。")
+            return
+
+        # 計算移動平均線 (MA)
+        df_analyzed = get_moving_averages(df_range)
+
+        # F-004: 主要顯示區域標題
+        st.header(f"📈 {symbol} 股票趨勢分析結果")
+        st.markdown(f"**分析期間**: {start_date.strftime('%Y-%m-%d')} 至 {end_date.strftime('%Y-%m-%d')}")
+
+        # --- F-005: 基本資訊展示 (st.columns(3)) ---
+        st.subheader("基本統計資訊")
+
+        # 確保數據集中有足夠的數據點來計算 MA
+        df_for_stats = df_analyzed.dropna(subset=['MA5', 'MA10', 'MA20', 'MA60'])
+
+        if not df_for_stats.empty:
+            # 統計基於有 MA 數據的期間
+            first_row = df_for_stats.iloc[0]
+            last_row = df_for_stats.iloc[-1]
+
+            start_price = first_row['Close']
+            end_price = last_row['Close']
+            price_change = ((end_price - start_price) / start_price) * 100
+            price_abs_change = end_price - start_price
+
+            col1, col2, col3 = st.columns(3)
+
+            with col1:
+                st.metric(
+                    label=f"起始收盤價 ({first_row['Date'].strftime('%Y-%m-%d')})",
+                    value=f"${start_price:,.2f}",
+                )
+            with col2:
+                st.metric(
+                    label=f"結束收盤價 ({last_row['Date'].strftime('%Y-%m-%d')})",
+                    value=f"${end_price:,.2f}",
+                )
+            with col3:
+                st.metric(
+                    label="期間漲跌幅",
+                    value=f"{price_change:.2f}%",
+                    delta=f"${price_abs_change:,.2f}" # 絕對變化值
+                )
+        else:
+            st.info("數據量不足，無法計算完整的移動平均線和統計資訊。")
+
+        # --- F-004: 股價K線圖與技術指標 ---
+        st.subheader("股價 K 線圖與技術指標")
+        if not df_analyzed.empty:
+            chart_fig = create_candlestick_chart(df_analyzed, symbol, start_date, end_date)
+            st.plotly_chart(chart_fig, use_container_width=True)
+        
+        st.divider()
+
+        # --- F-006: AI 技術分析 ---
+        st.subheader("🧠 AI 技術分析報告")
+
+        # 檢查是否有足夠的數據進行 AI 分析 (至少需要 60 筆數據來計算 MA60)
+        if len(df_for_stats) < 60:
+             st.warning("數據量不足以計算完整的 MA60，AI 分析的準確性可能受限。")
+        elif df_for_stats.empty:
+            st.error("數據量不足以進行 AI 深度分析 (MA60 計算需要至少 60 筆數據)。")
+            return
+
+        ai_analysis_result = generate_ai_insights(
+            symbol=symbol,
+            full_data=df_analyzed, # 傳遞完整計算 MA 的數據
+            openai_api_key=openai_api_key,
+            start_date=start_date,
+            end_date=end_date
+        )
+
+        st.markdown(ai_analysis_result)
+        st.divider()
+
+        # --- F-007: 歷史數據表格 ---
+        st.subheader("歷史數據表格 (最近 10 筆交易日)")
+        if not df_analyzed.empty:
+            # 顯示最近 10 筆數據，按日期降序排列
+            display_df = df_analyzed.tail(10).sort_values(by='Date', ascending=False).copy()
+            
+            # 格式化顯示
+            display_df['Date'] = display_df['Date'].dt.strftime('%Y-%m-%d')
+            # 使用 numpy.isnan 檢查 NaN 值，並使用 '-' 替換，符合 F-007 要求
+            for col in ['Open', 'High', 'Low', 'Close', 'MA5', 'MA10', 'MA20', 'MA60']:
+                display_df[col] = display_df[col].map(lambda x: f'{x:,.2f}' if not (isinstance(x, float) and np.isnan(x)) else '-')
+            display_df['Volume'] = display_df['Volume'].map('{:,.0f}'.format)
+
+            st.dataframe(
+                display_df[['Date', 'Open', 'High', 'Low', 'Close', 'Volume', 'MA5', 'MA10', 'MA20', 'MA60']],
+                use_container_width=True
+            )
+        else:
+            st.info("無數據可供展示。")
+
+# 執行主應用程式
+if __name__ == "__main__":
+    main()
